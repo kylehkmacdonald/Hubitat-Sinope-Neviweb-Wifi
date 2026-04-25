@@ -1,0 +1,205 @@
+/**
+ * Sinopé Neviweb Wi-Fi Thermostat
+ * - Supports temperature + heating setpoint
+ * - Parses nested Neviweb values
+ * - Uses setpointMode mapping when present:
+ *      setpointMode: off | manual | auto | autoBypass | away | frostProtection
+ * - Adds safe stubs for Hubitat calls (coolingSetpoint, fanCirculate) to stop errors
+ * - Adds sinopeMode label (Manual/Automatic/Off)
+ * - Adds dumpAttributes() helper
+ */
+
+metadata {
+    definition(name: "Sinopé Neviweb Wi-Fi Thermostat", namespace: "kyle.sinope", author: "Kyle + ChatGPT") {
+        capability "Thermostat"
+        capability "TemperatureMeasurement"
+        capability "Refresh"
+
+        command "setHeatingSetpoint", [[name: "tempC", type: "NUMBER", description: "Heating setpoint in °C"]]
+        command "setThermostatMode", [[name: "mode", type: "STRING", description: "off|heat|cool|auto"]]
+        command "setThermostatFanMode", [[name: "mode", type: "STRING", description: "auto|on|circulate (no-op)"]]
+        command "dumpAttributes"
+    }
+
+    preferences {
+        input name: "debugLogging", type: "bool", title: "Enable debug logging (Device)", defaultValue: true
+    }
+}
+
+def installed() { initialize() }
+def updated() { initialize() }
+
+private void initialize() {
+    if (settings.debugLogging) runIn(1800, "logsOff") // 30 minutes
+}
+
+def logsOff() {
+    device.updateSetting("debugLogging", [value: "false", type: "bool"])
+}
+
+def parseNeviwebAttributes(Map data) {
+    if (settings.debugLogging) log.debug "parseNeviwebAttributes: ${data}"
+
+    if (data.containsKey("roomTemperature")) {
+        BigDecimal t = extractNumber(data.roomTemperature, "value")
+        if (t != null) sendEvent(name: "temperature", value: t, unit: "°C")
+    }
+
+    if (data.containsKey("roomSetpoint")) {
+        BigDecimal sp = extractNumber(data.roomSetpoint)
+        if (sp != null) sendEvent(name: "heatingSetpoint", value: sp, unit: "°C")
+    }
+
+    if (data.containsKey("roomSetpointMin")) {
+        BigDecimal mn = extractNumber(data.roomSetpointMin)
+        if (mn != null) sendEvent(name: "heatingSetpointMin", value: mn, unit: "°C")
+    }
+
+    if (data.containsKey("roomSetpointMax")) {
+        BigDecimal mx = extractNumber(data.roomSetpointMax)
+        if (mx != null) sendEvent(name: "heatingSetpointMax", value: mx, unit: "°C")
+    }
+
+    if (data.containsKey("outputPercentDisplay")) {
+        BigDecimal pct = extractNumber(data.outputPercentDisplay, "percent")
+        if (pct != null) {
+            sendEvent(name: "powerLevel", value: pct)
+            sendEvent(name: "thermostatOperatingState", value: (pct > 0 ? "heating" : "idle"))
+        }
+    }
+
+    // ---- Mode mapping (prefer setpointMode) ----
+    boolean modeSet = false
+
+    if (data.containsKey("setpointMode")) {
+        def spm = data.setpointMode?.toString()?.toLowerCase()
+        // Neviweb common values: off, manual, auto, autoBypass, away, frostProtection
+        if (spm == "off") {
+            sendEvent(name: "thermostatMode", value: "off")
+            modeSet = true
+        } else if (spm == "manual") {
+            sendEvent(name: "thermostatMode", value: "heat")
+            modeSet = true
+        } else if (spm in ["auto","autobypass","away","frostprotection"]) {
+            sendEvent(name: "thermostatMode", value: "auto")
+            modeSet = true
+        }
+    }
+
+    // fallback mapping if setpointMode not present
+    if (!modeSet && data.containsKey("power")) {
+        def p = extractNumber(data.power)
+        if (p != null && p == 0) {
+            sendEvent(name: "thermostatMode", value: "off")
+            modeSet = true
+        }
+    }
+    if (!modeSet && data.containsKey("manualMode")) {
+        def mm = extractNumber(data.manualMode)
+        if (mm != null) {
+            sendEvent(name: "thermostatMode", value: (mm == 1 ? "heat" : "auto"))
+            modeSet = true
+        }
+    }
+    if (!modeSet && data.containsKey("mode")) {
+        def m = data.mode?.toString()?.toLowerCase()
+        if (m in ["off","heat","auto","cool"]) {
+            sendEvent(name: "thermostatMode", value: m)
+            modeSet = true
+        }
+    }
+
+    if (!device.currentValue("thermostatMode")) sendEvent(name: "thermostatMode", value: "heat")
+    if (!device.currentValue("thermostatFanMode")) sendEvent(name: "thermostatFanMode", value: "auto")
+
+    updateSinopeModeLabel()
+}
+
+private void updateSinopeModeLabel() {
+    def tm = device.currentValue("thermostatMode")
+    def label = "Manual"
+    if (tm == "auto") label = "Automatic"
+    else if (tm == "off") label = "Off"
+    else if (tm == "heat") label = "Manual"
+    sendEvent(name: "sinopeMode", value: label)
+}
+
+def refresh() {
+    if (settings.debugLogging) log.debug "refresh()"
+    parent?.pollDevice(device.deviceNetworkId)
+}
+
+def setHeatingSetpoint(tempC) {
+    BigDecimal t = extractNumber(tempC)
+    if (t == null) return
+
+    BigDecimal mn = extractNumber(device.currentValue("heatingSetpointMin"))
+    BigDecimal mx = extractNumber(device.currentValue("heatingSetpointMax"))
+    if (mn != null && t < mn) t = mn
+    if (mx != null && t > mx) t = mx
+
+    if (settings.debugLogging) log.debug "setHeatingSetpoint(${t}°C)"
+    sendEvent(name: "heatingSetpoint", value: t, unit: "°C")
+    parent?.setHeatingSetpoint(device.deviceNetworkId, t)
+}
+
+def setThermostatMode(String mode) {
+    mode = (mode ?: "").toLowerCase()
+    if (!(mode in ["off","heat","cool","auto"])) {
+        log.warn "Unsupported mode: ${mode}"
+        return
+    }
+    if (settings.debugLogging) log.debug "setThermostatMode(${mode})"
+
+    // optimistic UI update
+    sendEvent(name: "thermostatMode", value: mode)
+    updateSinopeModeLabel()
+
+    parent?.setThermostatMode(device.deviceNetworkId, mode)
+}
+
+// Convenience methods Hubitat might call
+def off()  { setThermostatMode("off") }
+def heat() { setThermostatMode("heat") }
+def cool() { setThermostatMode("cool") }
+def auto() { setThermostatMode("auto") }
+
+// Fan mode (no-op)
+def setThermostatFanMode(String mode) {
+    mode = (mode ?: "").toLowerCase()
+    if (!(mode in ["auto","on","circulate"])) mode = "auto"
+    if (settings.debugLogging) log.debug "setThermostatFanMode(${mode}) (no-op)"
+    sendEvent(name: "thermostatFanMode", value: mode)
+}
+def fanAuto() { setThermostatFanMode("auto") }
+def fanOn()   { setThermostatFanMode("on") }
+def fanCirculate() { setThermostatFanMode("circulate") }  // <- fixes your error
+
+// Cooling setpoint stubs (many Sinope are heat-only, but Hubitat may call these)
+def setCoolingSetpoint(tempC) {
+    if (settings.debugLogging) log.debug "setCoolingSetpoint(${tempC}) ignored (heat-only device)"
+    // no-op; prevents Hubitat exceptions
+}
+def setCoolLevel(tempC) { setCoolingSetpoint(tempC) }
+
+// Attribute probe
+def dumpAttributes() {
+    if (settings.debugLogging) log.debug "dumpAttributes()"
+    parent?.dumpDeviceAttributes(device.deviceNetworkId)
+}
+
+/* Helpers */
+private BigDecimal extractNumber(def val, String mapKey = null) {
+    try {
+        if (val == null) return null
+        if (val instanceof Map) {
+            if (mapKey && val.containsKey(mapKey)) return new BigDecimal(val[mapKey].toString())
+            if (val.containsKey("value")) return new BigDecimal(val.value.toString())
+            if (val.containsKey("percent")) return new BigDecimal(val.percent.toString())
+            return null
+        }
+        return (val instanceof BigDecimal) ? val : new BigDecimal(val.toString())
+    } catch (e) {
+        return null
+    }
+}
