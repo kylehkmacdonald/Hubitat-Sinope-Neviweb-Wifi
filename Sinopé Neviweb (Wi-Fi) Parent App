@@ -1,0 +1,479 @@
+/**
+ *  Sinopé Neviweb (Wi-Fi) Parent
+ *  - Logs into Neviweb cloud
+ *  - Discovers devices by location
+ *  - Creates multiple child thermostat devices (multi-select)
+ *  - Polls every N minutes
+ *  - Sets heating setpoint
+ *  - Sets mode using setpointMode (OFF/MANUAL/AUTO) when available
+ *  - Provides attribute dump tool for debugging
+ */
+
+definition(
+    name: "Sinopé Neviweb (Wi-Fi) Parent",
+    namespace: "kyle.sinope",
+    author: "Kyle + ChatGPT",
+    description: "Neviweb cloud connector for Sinopé Wi-Fi thermostats",
+    category: "Convenience",
+    singleInstance: true,
+    iconUrl: "https://raw.githubusercontent.com/hubitat/HubitatPublic/master/Images/App.png",
+    iconX2Url: "https://raw.githubusercontent.com/hubitat/HubitatPublic/master/Images/App@2x.png"
+)
+
+preferences {
+    page(name: "mainPage")
+    page(name: "discoverPage")
+}
+
+def mainPage() {
+    dynamicPage(name: "mainPage", title: "Sinopé Neviweb (Wi-Fi)", install: true, uninstall: true) {
+        section("Neviweb credentials") {
+            input "username", "text", title: "Neviweb Username (email)", required: true
+            input "password", "password", title: "Neviweb Password", required: true
+        }
+
+        section("Polling") {
+            input "pollMinutes", "number", title: "Poll interval (minutes)", defaultValue: 5, range: "3..60", required: true
+        }
+
+        section("Logging") {
+            input "debugLogging", "bool", title: "Enable debug logging (App)", defaultValue: true
+        }
+
+        section("Discovery") {
+            href(name: "toDiscover", page: "discoverPage", title: "Discover / Select Thermostats",
+                 description: "Discover devices and create thermostat children (multi-select)")
+        }
+
+        section("Status") {
+            paragraph "Session: ${state.sessionId ? 'OK' : 'Not logged in'}"
+            paragraph "AccountId: ${state.accountId ?: '—'}"
+            paragraph "LocationId: ${state.locationId ?: '—'}"
+            paragraph "Children: ${getChildDevices()?.size() ?: 0}"
+            if (state.lastError) paragraph "Last error: ${state.lastError}"
+        }
+    }
+}
+
+def discoverPage() {
+    dynamicPage(name: "discoverPage", title: "Discover Thermostats", install: false, uninstall: false) {
+        section("Login + fetch locations/devices") {
+            if (!ensureLoggedIn()) {
+                paragraph "Login failed. Verify username/password."
+                return
+            }
+
+            def locations = getLocationsSafe()
+            if (!locations) {
+                paragraph "No locations found. Check Neviweb account."
+                return
+            }
+
+            def locationOptions = locations.collectEntries { loc ->
+                [(loc.id.toString()): (loc.name ?: "Location ${loc.id}")]
+            }
+
+            input "chosenLocationId", "enum", title: "Choose location", required: true,
+                  options: locationOptions, submitOnChange: true
+
+            if (!settings.chosenLocationId) return
+
+            state.locationId = settings.chosenLocationId.toString()
+            def devices = getDevicesSafe(state.locationId)
+            if (!devices) {
+                paragraph "No devices returned for that location."
+                return
+            }
+
+            def deviceOptions = devices.collectEntries { d ->
+                [(d.id.toString()): (d.name ?: "Device ${d.id}")]
+            }
+
+            input "selectedDeviceIds", "enum", title: "Select thermostats to import (multi-select)",
+                  required: false, multiple: true, options: deviceOptions
+
+            input "createNow", "bool", title: "Create/Update selected thermostats now",
+                  defaultValue: false, submitOnChange: true
+
+            if (settings.createNow && settings.selectedDeviceIds) {
+                createSelectedChildren(devices, settings.selectedDeviceIds.collect { it.toString() })
+                paragraph "Created/updated thermostats. Tap Done."
+            }
+        }
+    }
+}
+
+def installed() { initialize() }
+
+def updated() {
+    unschedule()
+    initialize()
+}
+
+def initialize() {
+    state.lastError = null
+
+    Integer mins = (settings.pollMinutes ?: 5) as Integer
+    mins = Math.max(3, Math.min(60, mins))
+    schedule("0 */${mins} * ? * *", "pollAll")
+    runIn(2, "pollAll")
+
+    if (settings.debugLogging) runIn(1800, "disableDebugLogging") // 30 min
+}
+
+def disableDebugLogging() {
+    app.updateSetting("debugLogging", [value: "false", type: "bool"])
+}
+
+/* --------------------------
+   Child management
+-------------------------- */
+private void createSelectedChildren(List devices, List<String> ids) {
+    ids.each { id ->
+        def d = devices.find { it.id.toString() == id }
+        if (!d) return
+
+        def dni = id
+        def label = d.name ?: "Sinopé Thermostat ${id}"
+
+        def child = getChildDevice(dni)
+        if (!child) {
+            child = addChildDevice(
+                "kyle.sinope",
+                "Sinopé Neviweb Wi-Fi Thermostat",
+                dni,
+                [label: label, isComponent: true]
+            )
+            log.info "Created child: ${label} (${dni})"
+        } else {
+            child.setLabel(label)
+            log.info "Updated child label: ${label} (${dni})"
+        }
+    }
+}
+
+def pollAll() {
+    if (!ensureLoggedIn()) return
+    getChildDevices()?.each { child ->
+        pollDevice(child.deviceNetworkId)
+    }
+}
+
+/* --------------------------
+   Methods called by child driver
+-------------------------- */
+def pollDevice(String deviceId) {
+    if (!ensureLoggedIn()) return
+
+    // Include setpointMode (needed for your 6500)
+    def attrs = [
+        "roomTemperature",
+        "roomSetpoint",
+        "roomSetpointMin",
+        "roomSetpointMax",
+        "outputPercentDisplay",
+        "setpointMode",     // <- key for many Sinope WiFi units
+        // older/other keys (kept safe)
+        "manualMode",
+        "power",
+        "mode"
+    ].join(",")
+
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/device/${deviceId}/attribute",
+        query: [attributes: attrs],
+        headers: neviHeaders()
+    ]
+
+    try {
+        httpGet(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { pollDevice(deviceId) }
+                return
+            }
+            def data = resp.data
+            def child = getChildDevice(deviceId)
+            if (child && data) child.parseNeviwebAttributes(data)
+        }
+    } catch (e) {
+        log.warn "pollDevice(${deviceId}) error: ${e}"
+    }
+}
+
+def setHeatingSetpoint(String deviceId, BigDecimal tempC) {
+    if (!ensureLoggedIn()) return
+
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/device/${deviceId}/attribute",
+        requestContentType: "application/json",
+        contentType: "application/json",
+        headers: neviHeaders(),
+        body: [roomSetpoint: tempC]
+    ]
+
+    try {
+        httpPut(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { setHeatingSetpoint(deviceId, tempC) }
+                return
+            }
+            runIn(2, "pollAll")
+        }
+    } catch (e) {
+        log.warn "setHeatingSetpoint(${deviceId}) error: ${e}"
+    }
+}
+
+/**
+ * Mode control (primary): setpointMode
+ * - off  -> setpointMode: "off"
+ * - heat -> setpointMode: "manual"
+ * - auto -> setpointMode: "auto"
+ *
+ * Fallback chain kept for older units.
+ */
+def setThermostatMode(String deviceId, String hubitatMode) {
+    if (!ensureLoggedIn()) return
+
+    hubitatMode = (hubitatMode ?: "").toLowerCase()
+    if (!(hubitatMode in ["off","heat","auto","cool"])) {
+        log.warn "Unsupported thermostatMode request: ${hubitatMode}"
+        return
+    }
+
+    // Map Hubitat -> Neviweb setpointMode
+    String spm = null
+    if (hubitatMode == "off") spm = "off"
+    else if (hubitatMode == "heat") spm = "manual"
+    else if (hubitatMode == "auto") spm = "auto"
+    else if (hubitatMode == "cool") spm = "auto" // most of these are heat-only; treat as auto
+
+    List<Map> attempts = []
+
+    // Try setpointMode first (this is what your 6500 is reporting)
+    if (spm) attempts << [label: "setpointMode=${spm}", body: [setpointMode: spm]]
+
+    // Fallbacks (older guesses)
+    Integer manualModeVal = null
+    if (hubitatMode == "heat") manualModeVal = 1
+    if (hubitatMode in ["auto","cool"]) manualModeVal = 0
+
+    if (hubitatMode == "off") {
+        attempts << [label: "power=0 (fallback)", body: [power: 0]]
+        attempts << [label: "mode=off (fallback)", body: [mode: "off"]]
+        attempts << [label: "manualMode=1 (last resort)", body: [manualMode: 1]]
+    } else {
+        if (manualModeVal != null) attempts << [label: "manualMode=${manualModeVal} (fallback)", body: [manualMode: manualModeVal]]
+        attempts << [label: "power=1 (fallback)", body: [power: 1]]
+        attempts << [label: "mode=${hubitatMode} (fallback)", body: [mode: hubitatMode]]
+    }
+
+    attemptWriteChain(deviceId, attempts) {
+        runIn(2, "pollAll")
+    }
+}
+
+def dumpDeviceAttributes(String deviceId) {
+    if (!ensureLoggedIn()) return
+
+    def attrs = [
+        "roomTemperature","roomSetpoint","roomSetpointMin","roomSetpointMax","outputPercentDisplay",
+        "setpointMode",
+        "manualMode","power","mode",
+        "awayMode","roomSetpointAway","shedStatus",
+        "floorTemperature","airFloorMode"
+    ].join(",")
+
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/device/${deviceId}/attribute",
+        query: [attributes: attrs],
+        headers: neviHeaders()
+    ]
+
+    try {
+        httpGet(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { dumpDeviceAttributes(deviceId) }
+                return
+            }
+            log.warn "NEVIWEB ATTRIBUTE DUMP for ${deviceId}: ${resp.data}"
+        }
+    } catch (e) {
+        log.warn "dumpDeviceAttributes(${deviceId}) error: ${e}"
+    }
+}
+
+/* --------------------------
+   Write-chain helper with logging
+-------------------------- */
+private void attemptWriteChain(String deviceId, List<Map> attempts, Closure onSuccess = null) {
+    if (!attempts || attempts.isEmpty()) {
+        log.warn "All write attempts exhausted for device ${deviceId}"
+        return
+    }
+
+    def attempt = attempts.remove(0)
+
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/device/${deviceId}/attribute",
+        requestContentType: "application/json",
+        contentType: "application/json",
+        headers: neviHeaders(),
+        body: attempt.body
+    ]
+
+    try {
+        httpPut(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { attemptWriteChain(deviceId, [attempt] + attempts, onSuccess) }
+                return
+            }
+
+            if (settings.debugLogging) {
+                log.info "WRITE attempt '${attempt.label}' device=${deviceId} status=${resp?.status} body=${attempt.body} respData=${resp?.data}"
+            }
+
+            def d = resp?.data
+            def hasErr = (d instanceof Map) && (d.error || d.code)
+            if (hasErr) {
+                log.warn "Write attempt '${attempt.label}' failed: ${d}"
+                attemptWriteChain(deviceId, attempts, onSuccess)
+                return
+            }
+
+            if (onSuccess) onSuccess.call()
+        }
+    } catch (e) {
+        log.warn "Write attempt '${attempt.label}' threw: ${e}"
+        attemptWriteChain(deviceId, attempts, onSuccess)
+    }
+}
+
+/* --------------------------
+   Neviweb session + API helpers
+-------------------------- */
+private boolean ensureLoggedIn() {
+    if (state.sessionId && state.accountId) return true
+    return login()
+}
+
+private boolean login() {
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/login",
+        requestContentType: "application/json",
+        contentType: "application/json",
+        body: [
+            username: settings.username,
+            password: settings.password,
+            interface: "neviweb",
+            stayConnected: 1
+        ]
+    ]
+
+    try {
+        boolean ok = false
+        httpPost(params) { resp ->
+            def data = resp.data
+            if (!data?.session) {
+                log.warn "Login response missing session"
+                state.sessionId = null
+                state.cookieHeader = null
+                state.accountId = null
+                state.lastError = "Login response missing session"
+                ok = false
+                return
+            }
+
+            state.sessionId = data.session?.toString()
+            state.accountId = data.account?.id?.toString()
+
+            def setCookies = resp?.headers?.findAll { it?.name?.equalsIgnoreCase("Set-Cookie") }?.collect { it.value }
+            if (setCookies) state.cookieHeader = setCookies.collect { it.split(";")[0] }.join("; ")
+
+            if (settings.debugLogging) log.info "Neviweb login OK (account ${state.accountId})"
+            ok = true
+        }
+        return ok
+    } catch (e) {
+        log.warn "Login failed: ${e}"
+        state.lastError = "${e}"
+    }
+    return false
+}
+
+private Map neviHeaders() {
+    def h = ["Session-Id": state.sessionId]
+    if (state.cookieHeader) h["Cookie"] = state.cookieHeader
+    return h
+}
+
+private List getLocationsSafe() {
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/locations",
+        query: ["account\$id": state.accountId],
+        headers: neviHeaders()
+    ]
+    try {
+        List result = null
+        httpGet(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { result = getLocationsSafe() }
+                return
+            }
+            result = resp.data as List
+        }
+        return result
+    } catch (e) {
+        log.warn "getLocationsSafe error: ${e}"
+        return null
+    }
+}
+
+private List getDevicesSafe(String locationId) {
+    def params = [
+        uri: "https://neviweb.com",
+        path: "/api/devices",
+        query: ["location\$id": locationId],
+        headers: neviHeaders()
+    ]
+    try {
+        List result = null
+        httpGet(params) { resp ->
+            if (isSessionProblem(resp)) {
+                reloginAndRetry { result = getDevicesSafe(locationId) }
+                return
+            }
+            result = resp.data as List
+        }
+        return result
+    } catch (e) {
+        log.warn "getDevicesSafe error: ${e}"
+        return null
+    }
+}
+
+private boolean isSessionProblem(resp) {
+    def code = resp?.status
+    if (code == 401 || code == 403) return true
+    def d = resp?.data
+    if (d instanceof Map && (d.error || d.code)) {
+        def err = (d.error ?: d.code)?.toString()?.toUpperCase()
+        if (err?.contains("USRSESSEXP") || err?.contains("ACCSESSEXC")) return true
+    }
+    return false
+}
+
+private void reloginAndRetry(Closure work) {
+    state.sessionId = null
+    state.cookieHeader = null
+    state.accountId = null
+    if (login()) {
+        try { work.call() } catch (ignored) {}
+    }
+}
